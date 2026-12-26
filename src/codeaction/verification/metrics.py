@@ -152,28 +152,51 @@ def _delta_mag(achieved):
 
 
 def _motion_calls(events):
-    """Yield every executed motion call, whether issued directly or from inside ``run_code``.
+    """Yield direct motion calls and those in ``run_code`` or ``run_program`` traces.
 
-    A ``run_code`` call is one transcript event however many robot commands it executed, and its
-    commands appear only in the result's ``internal_trace``. Counting the top level alone therefore
+    A code block produces one transcript event however many robot commands it executed.
+    Its ``internal_trace`` records individual returns. Counting the top level alone therefore
     scored a model that drives the robot from the sandbox as having made no motion at all: on the
     2026-08-15 `scan_object` set it reported 0 motion calls for claude-opus-5 and gemini-3.6-flash,
     both of which had moved objects by more than 0.2 m.
     """
     for e in events or []:
-        if e.get("event") != "tool":
+        kind = e.get("event")
+        tool = e.get("tool")
+        if kind == "tool":
+            result = e.get("result")
+            if tool in MOTION_TOOLS:
+                yield tool, (result or {})
+        elif kind == "interrupted_block" and tool in _CODE_TOOLS:
+            # The time limit can interrupt a call before it returns. Only earlier
+            # returns are available, on the server event itself.
+            result = e
+        elif (
+            kind == "unintended_collision"
+            and tool in _CODE_TOOLS
+            and isinstance(e.get("args"), dict)
+        ):
+            # Transcript 2.6 kept the completed part of a block in its result.
+            result = e.get("result")
+        else:
             continue
-        if e.get("tool") in MOTION_TOOLS:
-            yield e.get("tool"), (e.get("result") or {})
-        result = e.get("result")
         trace = result.get("internal_trace") if isinstance(result, dict) else None
         for item in trace or ():
             if isinstance(item, dict) and item.get("tool") in MOTION_TOOLS:
-                yield item["tool"], (item.get("result") or {})
+                nested_result = item.get("result")
+                if isinstance(nested_result, dict):
+                    yield item["tool"], nested_result
+                elif tool in _CODE_TOOLS and item.get("status") in (
+                    "SUCCESS",
+                    "FAILED",
+                    "ABORTED",
+                ):
+                    # Compact sandbox rows carry status directly and omit displacement.
+                    yield item["tool"], item
 
 
 def motion_stats(events) -> dict:
-    """Result-aware wasted-motion metrics over transcript `tool` events (L2, 2026-07-04: naive
+    """Result-aware wasted-motion metrics over recorded outcomes (L2, 2026-07-04: naive
     repeated-call detectors miss our loops — thrash lives in RESULT space). Wasted = a motion
     command that FAILED, or 'succeeded' with ~zero achieved displacement and no new contact.
     ABORTED-on-contact is EVIDENCE, not waste. Analysis only — never an in-loop gate (L3)."""
